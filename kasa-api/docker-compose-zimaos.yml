@@ -1,0 +1,22 @@
+version: '3.8'
+
+services:
+  kasa-api:
+    image: node:22-slim
+    container_name: kasa-api
+    working_dir: /app
+    # server.js'i ZimaOS'taki /DATA/AppData/kasa-api/ dizininden oku
+    volumes:
+      - /DATA/AppData/kasa-api:/app:ro
+      - kasa_data:/app/data
+    environment:
+      - NODE_ENV=production
+      - PORT=3000
+    ports:
+      - "3000:3000"
+    command: >
+      sh -c "npm install cors express && node server.js"
+    restart: unless-stopped
+
+volumes:
+  kasa_data:

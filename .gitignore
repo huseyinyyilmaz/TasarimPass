@@ -43,3 +43,15 @@ app.*.map.json
 /android/app/debug
 /android/app/profile
 /android/app/release
+
+# Release signing
+/android/key.properties
+*.jks
+*.keystore
+
+# Local scratch files
+/hata.txt
+/test_app/
+/tmp_api_1zip/
+/.analyze.out
+/temp_main_dashboard.txt

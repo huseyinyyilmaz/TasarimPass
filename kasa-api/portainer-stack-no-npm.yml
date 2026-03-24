@@ -1,0 +1,221 @@
+﻿version: '3.8'
+
+services:
+  kasa-api:
+    image: node:22-slim
+    container_name: kasa-api
+    working_dir: /app
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    volumes:
+      - kasa_data:/app/data
+    environment:
+      - NODE_ENV=production
+      - PORT=3000
+      - HOST=0.0.0.0
+    command:
+      - sh
+      - -c
+      - |
+        cat > /app/server.js << 'EOF'
+        const fs = require('fs');
+        const path = require('path');
+        const http = require('http');
+        const { URL } = require('url');
+        const { DatabaseSync } = require('node:sqlite');
+
+        const HOST = process.env.HOST || '0.0.0.0';
+        const PORT = Number(process.env.PORT || 3000);
+
+        const dataDir = '/app/data';
+        fs.mkdirSync(dataDir, { recursive: true });
+        const dbPath = path.join(dataDir, 'tasarimpass.db');
+        const db = new DatabaseSync(dbPath);
+
+        db.exec(`
+          CREATE TABLE IF NOT EXISTS passwords (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            title TEXT NOT NULL,
+            username TEXT,
+            password TEXT NOT NULL,
+            url TEXT,
+            category TEXT DEFAULT 'Kisisel',
+            notes TEXT,
+            is_deleted INTEGER DEFAULT 0,
+            deleted_at DATETIME,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+          )
+        `);
+
+        function sendJson(res, status, body) {
+          res.writeHead(status, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Access-Control-Allow-Origin': '*',
+            'Access-Control-Allow-Methods': 'GET,POST,PUT,DELETE,OPTIONS',
+            'Access-Control-Allow-Headers': 'Content-Type,X-Request-Id,X-Device-Id',
+          });
+          res.end(JSON.stringify(body));
+        }
+
+        function readJson(req) {
+          return new Promise((resolve, reject) => {
+            let raw = '';
+            req.on('data', (chunk) => {
+              raw += chunk;
+              if (raw.length > 1024 * 1024) {
+                reject(new Error('Body too large'));
+                req.destroy();
+              }
+            });
+            req.on('end', () => {
+              if (!raw) return resolve({});
+              try {
+                resolve(JSON.parse(raw));
+              } catch {
+                reject(new Error('Invalid JSON'));
+              }
+            });
+            req.on('error', reject);
+          });
+        }
+
+        function normalizeCategory(value) {
+          if (typeof value !== 'string') return 'Kisisel';
+          const v = value.trim();
+          return v || 'Kisisel';
+        }
+
+        function trimOrEmpty(value) {
+          if (typeof value !== 'string') return '';
+          return value.trim();
+        }
+
+        // Soft-delete cleanup: every hour
+        setInterval(() => {
+          try {
+            db.prepare("DELETE FROM passwords WHERE is_deleted = 1 AND deleted_at < datetime('now', '-7 days')").run();
+          } catch (e) {
+            console.error('[cleanup]', e.message);
+          }
+        }, 60 * 60 * 1000);
+
+        const server = http.createServer(async (req, res) => {
+          try {
+            if (req.method === 'OPTIONS') {
+              res.writeHead(204, {
+                'Access-Control-Allow-Origin': '*',
+                'Access-Control-Allow-Methods': 'GET,POST,PUT,DELETE,OPTIONS',
+                'Access-Control-Allow-Headers': 'Content-Type,X-Request-Id,X-Device-Id',
+              });
+              return res.end();
+            }
+
+            const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+            const pathname = url.pathname;
+
+            if (req.method === 'GET' && pathname === '/health') {
+              return sendJson(res, 200, { ok: true, dbPath, now: new Date().toISOString() });
+            }
+
+            if (req.method === 'GET' && pathname === '/passwords') {
+              const category = (url.searchParams.get('category') || '').trim();
+              const allAliases = new Set(['Tumu', 'Tum', 'tumu', 'tum']);
+              const useCategory = category && !allAliases.has(category);
+              const rows = useCategory
+                ? db.prepare('SELECT * FROM passwords WHERE is_deleted=0 AND category=? ORDER BY created_at DESC').all(category)
+                : db.prepare('SELECT * FROM passwords WHERE is_deleted=0 ORDER BY created_at DESC').all();
+              return sendJson(res, 200, rows);
+            }
+
+            if (req.method === 'POST' && pathname === '/passwords') {
+              const body = await readJson(req);
+              const title = trimOrEmpty(body.title);
+              const password = typeof body.password === 'string' ? body.password : '';
+              if (!title || !password) {
+                return sendJson(res, 400, { message: 'title ve password gerekli' });
+              }
+              const result = db.prepare(
+                'INSERT INTO passwords (title, username, password, url, category, notes) VALUES (?, ?, ?, ?, ?, ?)'
+              ).run(
+                title,
+                trimOrEmpty(body.username),
+                password,
+                trimOrEmpty(body.url),
+                normalizeCategory(body.category),
+                trimOrEmpty(body.notes)
+              );
+              return sendJson(res, 201, { id: Number(result.lastInsertRowid), message: 'Kaydedildi' });
+            }
+
+            if (req.method === 'PUT' && /^\/passwords\/\d+$/.test(pathname)) {
+              const id = Number(pathname.split('/')[2]);
+              const body = await readJson(req);
+              const title = trimOrEmpty(body.title);
+              const password = typeof body.password === 'string' ? body.password : '';
+              if (!title || !password) {
+                return sendJson(res, 400, { message: 'title ve password gerekli' });
+              }
+              const result = db.prepare(
+                'UPDATE passwords SET title=?, username=?, password=?, url=?, category=?, notes=?, updated_at=CURRENT_TIMESTAMP WHERE id=? AND is_deleted=0'
+              ).run(
+                title,
+                trimOrEmpty(body.username),
+                password,
+                trimOrEmpty(body.url),
+                normalizeCategory(body.category),
+                trimOrEmpty(body.notes),
+                id
+              );
+              if (result.changes === 0) return sendJson(res, 404, { message: 'Kayit bulunamadi' });
+              return sendJson(res, 200, { message: 'Guncellendi' });
+            }
+
+            if (req.method === 'DELETE' && /^\/passwords\/\d+$/.test(pathname)) {
+              const id = Number(pathname.split('/')[2]);
+              const result = db.prepare(
+                'UPDATE passwords SET is_deleted=1, deleted_at=CURRENT_TIMESTAMP, updated_at=CURRENT_TIMESTAMP WHERE id=? AND is_deleted=0'
+              ).run(id);
+              if (result.changes === 0) return sendJson(res, 404, { message: 'Kayit bulunamadi' });
+              return sendJson(res, 200, { message: 'Cop kutusuna tasindi' });
+            }
+
+            if (req.method === 'GET' && pathname === '/trash') {
+              const rows = db.prepare('SELECT * FROM passwords WHERE is_deleted=1 ORDER BY deleted_at DESC').all();
+              return sendJson(res, 200, rows);
+            }
+
+            if (req.method === 'POST' && /^\/trash\/\d+\/restore$/.test(pathname)) {
+              const id = Number(pathname.split('/')[2]);
+              const result = db.prepare(
+                'UPDATE passwords SET is_deleted=0, deleted_at=NULL, updated_at=CURRENT_TIMESTAMP WHERE id=? AND is_deleted=1'
+              ).run(id);
+              if (result.changes === 0) return sendJson(res, 404, { message: 'Kayit bulunamadi' });
+              return sendJson(res, 200, { message: 'Geri yuklendi' });
+            }
+
+            if (req.method === 'DELETE' && /^\/trash\/\d+\/permanent$/.test(pathname)) {
+              const id = Number(pathname.split('/')[2]);
+              const result = db.prepare('DELETE FROM passwords WHERE id=? AND is_deleted=1').run(id);
+              if (result.changes === 0) return sendJson(res, 404, { message: 'Kayit bulunamadi' });
+              return sendJson(res, 200, { message: 'Kalici silindi' });
+            }
+
+            return sendJson(res, 404, { message: 'Not found' });
+          } catch (e) {
+            console.error('[api-error]', e);
+            return sendJson(res, 500, { message: e.message || 'Sunucu hatasi' });
+          }
+        });
+
+        server.listen(PORT, HOST, () => {
+          console.log(`Kasa API running on http://${HOST}:${PORT}`);
+          console.log(`Database: ${dbPath}`);
+        });
+        EOF
+
+        node /app/server.js
+
+volumes:
+  kasa_data:

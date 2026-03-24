@@ -1,0 +1,202 @@
+﻿version: '3.8'
+
+services:
+  kasa-api:
+    image: node:22-slim
+    container_name: kasa-api
+    working_dir: /app
+    ports:
+      - "3000:3000"
+    volumes:
+      - kasa_data:/app/data
+    environment:
+      - NODE_ENV=production
+      - PORT=3000
+    command:
+      - sh
+      - -c
+      - |
+        npm install --omit=dev cors express
+        cat > server.js << 'EOF'
+        const express = require('express');
+        const cors = require('cors');
+        const fs = require('fs');
+        const path = require('path');
+        const { DatabaseSync } = require('node:sqlite');
+
+        const app = express();
+        app.use(express.json());
+        app.use(cors({ origin: true }));
+
+        const dataDir = '/app/data';
+        fs.mkdirSync(dataDir, { recursive: true });
+        const db = new DatabaseSync(path.join(dataDir, 'tasarimpass.db'));
+
+        function hasColumn(tableName, columnName) {
+          try {
+            const rows = db.prepare(`PRAGMA table_info(${tableName})`).all();
+            return rows.some((row) => row.name === columnName);
+          } catch (_) {
+            return false;
+          }
+        }
+
+        function ensureColumn(tableName, columnName, definitionSql) {
+          if (hasColumn(tableName, columnName)) return;
+          db.exec(`ALTER TABLE ${tableName} ADD COLUMN ${columnName} ${definitionSql}`);
+        }
+
+        function trimOrEmpty(value) {
+          if (typeof value !== 'string') return '';
+          return value.trim();
+        }
+
+        function normalizeCategory(value) {
+          const normalized = trimOrEmpty(value);
+          return normalized || 'Kisisel';
+        }
+
+        db.exec(`
+          CREATE TABLE IF NOT EXISTS passwords (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            recovery_phrase_hash TEXT NOT NULL DEFAULT 'legacy',
+            title TEXT NOT NULL,
+            username TEXT,
+            password TEXT NOT NULL,
+            url TEXT,
+            category TEXT DEFAULT 'Kisisel',
+            notes TEXT,
+            is_deleted INTEGER DEFAULT 0,
+            deleted_at DATETIME,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+          )
+        `);
+
+        ensureColumn('passwords', 'recovery_phrase_hash', "TEXT NOT NULL DEFAULT 'legacy'");
+        ensureColumn('passwords', 'username', 'TEXT');
+        ensureColumn('passwords', 'url', 'TEXT');
+        ensureColumn('passwords', 'category', "TEXT DEFAULT 'Kisisel'");
+        ensureColumn('passwords', 'notes', 'TEXT');
+        ensureColumn('passwords', 'is_deleted', 'INTEGER DEFAULT 0');
+        ensureColumn('passwords', 'deleted_at', 'DATETIME');
+        ensureColumn('passwords', 'created_at', 'DATETIME DEFAULT CURRENT_TIMESTAMP');
+        ensureColumn('passwords', 'updated_at', 'DATETIME DEFAULT CURRENT_TIMESTAMP');
+
+        setInterval(() => {
+          try {
+            db.prepare("DELETE FROM passwords WHERE is_deleted = 1 AND deleted_at < datetime('now', '-7 days')").run();
+          } catch (err) {
+            console.error('[Cleanup]', err.message);
+          }
+        }, 60 * 60 * 1000);
+
+        app.get('/health', (_req, res) => {
+          res.json({ ok: true, now: new Date().toISOString() });
+        });
+
+        app.get('/passwords', (req, res) => {
+          try {
+            const { category } = req.query;
+            const useCategoryFilter = typeof category === 'string' && category.trim() !== '' && category !== 'Tumu';
+            const query = useCategoryFilter
+              ? 'SELECT * FROM passwords WHERE is_deleted = 0 AND category = ? ORDER BY created_at DESC'
+              : 'SELECT * FROM passwords WHERE is_deleted = 0 ORDER BY created_at DESC';
+            const stmt = db.prepare(query);
+            const rows = useCategoryFilter ? stmt.all(category.trim()) : stmt.all();
+            res.json(rows);
+          } catch (err) {
+            res.status(500).json({ message: err.message });
+          }
+        });
+
+        app.post('/passwords', (req, res) => {
+          try {
+            const { title, username, password, url, category, notes } = req.body || {};
+            const cleanTitle = trimOrEmpty(title);
+            const cleanPassword = typeof password === 'string' ? password : '';
+            if (!cleanTitle || !cleanPassword) return res.status(400).json({ message: 'title ve password gerekli' });
+            const result = db
+              .prepare('INSERT INTO passwords (recovery_phrase_hash, title, username, password, url, category, notes) VALUES (?, ?, ?, ?, ?, ?, ?)')
+              .run('legacy', cleanTitle, trimOrEmpty(username), cleanPassword, trimOrEmpty(url), normalizeCategory(category), trimOrEmpty(notes));
+            res.status(201).json({ id: Number(result.lastInsertRowid), message: 'Kaydedildi' });
+          } catch (err) {
+            res.status(500).json({ message: err.message });
+          }
+        });
+
+        app.put('/passwords/:id', (req, res) => {
+          try {
+            const id = Number(req.params.id);
+            if (!Number.isFinite(id) || id <= 0) return res.status(400).json({ message: 'Gecersiz id' });
+            const { title, username, password, url, category, notes } = req.body || {};
+            const cleanTitle = trimOrEmpty(title);
+            const cleanPassword = typeof password === 'string' ? password : '';
+            if (!cleanTitle || !cleanPassword) return res.status(400).json({ message: 'title ve password gerekli' });
+            const result = db
+              .prepare('UPDATE passwords SET title=?, username=?, password=?, url=?, category=?, notes=?, updated_at=CURRENT_TIMESTAMP WHERE id=? AND is_deleted=0')
+              .run(cleanTitle, trimOrEmpty(username), cleanPassword, trimOrEmpty(url), normalizeCategory(category), trimOrEmpty(notes), id);
+            if (result.changes === 0) return res.status(404).json({ message: 'Kayit bulunamadi' });
+            res.json({ message: 'Guncellendi' });
+          } catch (err) {
+            res.status(500).json({ message: err.message });
+          }
+        });
+
+        app.delete('/passwords/:id', (req, res) => {
+          try {
+            const id = Number(req.params.id);
+            if (!Number.isFinite(id) || id <= 0) return res.status(400).json({ message: 'Gecersiz id' });
+            const result = db
+              .prepare('UPDATE passwords SET is_deleted=1, deleted_at=CURRENT_TIMESTAMP, updated_at=CURRENT_TIMESTAMP WHERE id=? AND is_deleted=0')
+              .run(id);
+            if (result.changes === 0) return res.status(404).json({ message: 'Kayit bulunamadi' });
+            res.json({ message: 'Cop kutusuna tasindi' });
+          } catch (err) {
+            res.status(500).json({ message: err.message });
+          }
+        });
+
+        app.get('/trash', (_req, res) => {
+          try {
+            const rows = db.prepare('SELECT * FROM passwords WHERE is_deleted = 1 ORDER BY deleted_at DESC').all();
+            res.json(rows);
+          } catch (err) {
+            res.status(500).json({ message: err.message });
+          }
+        });
+
+        app.post('/trash/:id/restore', (req, res) => {
+          try {
+            const id = Number(req.params.id);
+            if (!Number.isFinite(id) || id <= 0) return res.status(400).json({ message: 'Gecersiz id' });
+            const result = db
+              .prepare('UPDATE passwords SET is_deleted=0, deleted_at=NULL, updated_at=CURRENT_TIMESTAMP WHERE id=? AND is_deleted=1')
+              .run(id);
+            if (result.changes === 0) return res.status(404).json({ message: 'Kayit bulunamadi' });
+            res.json({ message: 'Geri yuklendi' });
+          } catch (err) {
+            res.status(500).json({ message: err.message });
+          }
+        });
+
+        app.delete('/trash/:id/permanent', (req, res) => {
+          try {
+            const id = Number(req.params.id);
+            if (!Number.isFinite(id) || id <= 0) return res.status(400).json({ message: 'Gecersiz id' });
+            const result = db.prepare('DELETE FROM passwords WHERE id=? AND is_deleted=1').run(id);
+            if (result.changes === 0) return res.status(404).json({ message: 'Kayit bulunamadi' });
+            res.json({ message: 'Kalici silindi' });
+          } catch (err) {
+            res.status(500).json({ message: err.message });
+          }
+        });
+
+        const port = Number(process.env.PORT || 3000);
+        app.listen(port, () => console.log('API calisiyor: ' + port));
+        EOF
+        node server.js
+    restart: unless-stopped
+
+volumes:
+  kasa_data:

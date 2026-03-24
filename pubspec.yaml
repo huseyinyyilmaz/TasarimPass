@@ -1,5 +1,5 @@
 name: kisisel_kasa
-description: "TasarımPass - Kişisel Şifre Yöneticisi"
+description: "TasarimPass - Kişisel Şifre Yöneticisi"
 publish_to: 'none'
 version: 1.0.0+1
 
@@ -11,14 +11,35 @@ dependencies:
     sdk: flutter
   cupertino_icons: ^1.0.2
   http: ^1.2.0
+  shared_preferences: ^2.2.2
+  connectivity_plus: ^6.0.3
+  local_auth: ^2.2.0
+  cryptography: ^2.7.0
+  device_info_plus: ^9.1.2
+  uuid: ^4.3.3
+  path_provider: ^2.1.2
+  share_plus: ^7.2.1
+  crypto: ^3.0.3
 
 dev_dependencies:
   flutter_test:
     sdk: flutter
   flutter_lints: ^3.0.0
+  flutter_launcher_icons: ^0.14.4
 
-# İŞTE KRİTİK KISIM: Sadece bir tane "flutter:" başlığı var ve her şey onun altında.
 flutter:
   uses-material-design: true
   assets:
     - assets/logo.png
+    - assets/icon_white.png
+    - assets/icon_black.png
+    - assets/Beyaz.png
+
+flutter_launcher_icons:
+  android: true
+  ios: true
+  image_path: assets/icon_white.png
+  adaptive_icon_background: "#000000"
+  adaptive_icon_foreground: assets/icon_white.png
+  adaptive_icon_monochrome: assets/icon_black.png
+  remove_alpha_ios: true
